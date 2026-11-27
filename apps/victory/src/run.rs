@@ -91,16 +91,21 @@ pub fn run(
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
     let series_s_936p = std::env::var("VICTORY_SERIES_S_936P").as_deref() == Ok("1");
+    let series_s_720p = std::env::var("VICTORY_SERIES_S_720P").as_deref() == Ok("1");
     let render_scale = std::env::var("VICTORY_RENDER_SCALE").ok();
-    anyhow::ensure!(!series_s_936p || render_scale.is_some(), "VICTORY_SERIES_S_936P requires VICTORY_RENDER_SCALE");
+    anyhow::ensure!(!(series_s_720p && series_s_936p), "select a single Series S output");
+    anyhow::ensure!(!(series_s_720p || series_s_936p) || render_scale.is_some(), "Series S output selection requires VICTORY_RENDER_SCALE");
     let images = if let Some(scale) = render_scale {
         anyhow::ensure!(matches!(console, Console::SeriesS) && !native_1440p && upscaler.is_none(), "VICTORY_RENDER_SCALE requires Series S with the temporal renderer");
         let scale: f32 = scale.trim().parse().context("invalid VICTORY_RENDER_SCALE")?;
         native_1440p::prepare_temporal_scale(&mut prepared, scale)?;
-        let mode = if series_s_936p {
-            native_1440p::prepare_series_s_936p(&mut prepared)?;
-            println!("display        1664x936 SDR requested, scene at {scale} through the temporal renderer");
-            "temporal-936p"
+        let mode = if series_s_720p || series_s_936p {
+            native_1440p::prepare_series_s_display(&mut prepared, series_s_720p)?;
+            let (size, mode) = if series_s_720p { ("1280x720", "temporal-720p-reserved") } else { ("1664x936", "temporal-936p") };
+            // SAFETY: the title and its display-mode query have not started.
+            unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", size) };
+            println!("display        {size} SDR requested, scene at {scale} through the temporal renderer");
+            mode
         } else {
             println!("display        the title's output, scene at {scale} through its temporal renderer");
             "temporal"

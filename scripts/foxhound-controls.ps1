@@ -40,7 +40,6 @@ function Get-FoxhoundControls {
             $profile = $null
         }
     }
-    if (!$Configure -and !$profile) { return @{} }
     if (!$profile) { $profile = [pscustomobject]@{keys = $defaults; mouseLook = $true; sensitivity = 1.0} }
 
     if ($Configure) {

@@ -4,6 +4,7 @@ param(
     [string]$CacheRoot = (Join-Path $env:LOCALAPPDATA 'VictoryFoxhound'),
     [switch]$Stock,
     [switch]$NativeResolution,
+    [switch]$Output936p,
     [switch]$Output1080p,
     [switch]$ShowProfile,
     [switch]$ConfigureControls,
@@ -11,7 +12,7 @@ param(
     [string]$FrameTimes,
     [ValidateSet('release', 'diag')][string]$Build = 'release',
     [hashtable]$More = @{},
-    [ValidateRange(0.2, 1.0)][double]$RenderScale = 0.39,
+    [ValidateRange(0.2, 1.0)][double]$RenderScale = 0.50,
     [ValidateRange(0, 100000)][int]$WarmUsed = 40,
     [ValidateRange(128, 2048)][int]$CardBuffersMiB = 1024,
     [ValidateRange(16, 32768)][int]$CardMinKiB = 64,
@@ -19,6 +20,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if (@($NativeResolution, $Output936p, $Output1080p).Where({ $_ }).Count -gt 1) {
+    throw 'Choisis un seul mode de sortie.'
+}
 $repo = Split-Path $PSScriptRoot -Parent
 $game = $GameExe
 $base = $CacheRoot
@@ -48,9 +52,13 @@ if (!$Stock) {
     if (!$NativeResolution) {
         if ($Output1080p) {
             if (!$PSBoundParameters.ContainsKey('RenderScale')) { $RenderScale = 0.35 }
-        } else {
+        } elseif ($Output936p) {
+            if (!$PSBoundParameters.ContainsKey('RenderScale')) { $RenderScale = 0.39 }
             $settings.VICTORY_SERIES_S_936P = '1'
             $settings.VICTORY_DISPLAY_MODE = '1664x936'
+        } else {
+            $settings.VICTORY_SERIES_S_720P = '1'
+            $settings.VICTORY_DISPLAY_MODE = '1280x720'
         }
         $settings.VICTORY_RENDER_SCALE = $RenderScale.ToString([Globalization.CultureInfo]::InvariantCulture)
     }

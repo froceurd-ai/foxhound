@@ -84,19 +84,53 @@ const TEMPORAL_SCALE_MAX: u32 = 0x028f_1e87;
 const SDR_936P_MODE: u32 = 0x0615_c0d0;
 const SDR_1080P_MODE: u32 = 0x0615_c0e0;
 const SERIES_S_SCANOUT_RESERVATION: u32 = 0x0247_ad45;
+const COPY_DISPLAY_SIZE: u32 = 0x05eb_24f0;
+const ACTIVE_DISPLAY_SIZE: u32 = 0x0a94_38cc;
+const SCANOUT_SIZE: u32 = 0x075e_6fe0;
+const ACTIVE_DISPLAY_FORMAT: u32 = 0x0a94_38dc;
+const SCANOUT_FORMAT: u32 = 0x075e_6fe8;
 
-/// Prefer the retail image's next smaller SDR mode. Keep its validation
-/// active and use the 78 MiB reservation verified at 1664x936.
-pub(super) fn prepare_series_s_936p(image: &mut PreparedImage) -> Result<()> {
+/// Prefer the retail image's next smaller SDR mode. For a 720p output,
+/// override the dimensions copied into the scanout configuration as well.
+/// Each reservation rounds up the measured use to the next 2 MiB boundary
+/// as checked by the title.
+pub(super) fn prepare_series_s_display(image: &mut PreparedImage, output_720p: bool) -> Result<()> {
     const MODE_936P: [u8; 16] = [128, 6, 0, 0, 168, 3, 0, 0, 60, 0, 0, 0, 1, 0, 0, 0];
     const MODE_1080P: [u8; 16] = [128, 7, 0, 0, 56, 4, 0, 0, 60, 0, 0, 0, 1, 0, 0, 0];
-    ensure!(image.original_hash.to_hex().as_str() == RETAIL_BUILD, "unsupported 936p display build");
+    ensure!(image.original_hash.to_hex().as_str() == RETAIL_BUILD, "unsupported Series S display build");
     ensure!(*field::<16>(image, SDR_936P_MODE)? == MODE_936P, "unexpected retail 936p mode");
     ensure!(*field::<16>(image, SDR_1080P_MODE)? == MODE_1080P, "unexpected retail 1080p mode");
     let reservation = field::<5>(image, SERIES_S_SCANOUT_RESERVATION)?;
     ensure!(*reservation == [0xb8, 0, 0, 0x20, 5], "unexpected Series S scanout reservation");
-    reservation[1..].copy_from_slice(&(78u32 << 20).to_le_bytes());
+    let bytes = if output_720p { 72u32 } else { 78u32 } << 20;
+    reservation[1..].copy_from_slice(&bytes.to_le_bytes());
     *field::<16>(image, SDR_1080P_MODE)? = MODE_936P;
+    if output_720p {
+        // The display selection falls back to 1440p when the intermediate
+        // modes announce only 720p. Set the dimensions after mode selection
+        // where the title copies them to its scanout configuration. Keep
+        // the active dimensions in sync for the window and UI.
+        let size = field::<38>(image, COPY_DISPLAY_SIZE)?;
+        ensure!(*size == [
+            0x8b, 0x05, 0xd6, 0x13, 0xa9, 0x04, 0x8b, 0x15, 0xd4, 0x13, 0xa9, 0x04,
+            0x0f, 0xb6, 0x0d, 0xd9, 0x13, 0xa9, 0x04, 0x89, 0x05, 0xd7, 0x4a, 0x73, 0x01,
+            0x89, 0x15, 0xd5, 0x4a, 0x73, 0x01, 0x89, 0x0d, 0xd3, 0x4a, 0x73, 0x01,
+            0xc3,
+        ], "unexpected display size update");
+        // movabs rax, height:width; mov [active size], rax;
+        // mov [scanout size], rax. Keep the original byte-format copy.
+        size[..2].copy_from_slice(&[0x48, 0xb8]);
+        size[2..6].copy_from_slice(&1280u32.to_le_bytes());
+        size[6..10].copy_from_slice(&720u32.to_le_bytes());
+        size[10..13].copy_from_slice(&[0x48, 0x89, 0x05]);
+        size[13..17].copy_from_slice(&(ACTIVE_DISPLAY_SIZE - (COPY_DISPLAY_SIZE + 17)).to_le_bytes());
+        size[17..20].copy_from_slice(&[0x48, 0x89, 0x05]);
+        size[20..24].copy_from_slice(&(SCANOUT_SIZE - (COPY_DISPLAY_SIZE + 24)).to_le_bytes());
+        size[24..27].copy_from_slice(&[0x0f, 0xb6, 0x0d]);
+        size[27..31].copy_from_slice(&(ACTIVE_DISPLAY_FORMAT - (COPY_DISPLAY_SIZE + 31)).to_le_bytes());
+        size[31..33].copy_from_slice(&[0x89, 0x0d]);
+        size[33..37].copy_from_slice(&(SCANOUT_FORMAT - (COPY_DISPLAY_SIZE + 37)).to_le_bytes());
+    }
     Ok(())
 }
 
