@@ -111,11 +111,48 @@ trait Source: Send {
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
+    fn mouse_look(&mut self) -> PadState {
+        PadState::default()
+    }
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
+struct PadBindings {
+    buttons: [(u8, u32); 14],
+    axes: [u8; 10],
+}
+
+fn pad_bindings() -> &'static PadBindings {
+    static BINDINGS: std::sync::OnceLock<PadBindings> = std::sync::OnceLock::new();
+    BINDINGS.get_or_init(|| {
+        let mut bindings = PadBindings {
+            buttons: FALLBACK_BUTTONS,
+            axes: *b"ZCADWSLJIK",
+        };
+        // Buttons in FALLBACK_BUTTONS order, then LT, RT, left/right/up/down
+        // on the left stick, right/left/up/down on the right stick.
+        if let Ok(value) = std::env::var("VICTORY_PAD_BINDINGS") {
+            let keys = value.split(',').map(str::parse::<u8>).collect::<Result<Vec<_>, _>>();
+            if let Ok(keys) = keys
+                && keys.len() == 24
+                && keys.iter().all(|&key| key == 0 || (0x08..0xff).contains(&key) && key != 0x77)
+            {
+                for (binding, &key) in bindings.buttons.iter_mut().zip(&keys) {
+                    binding.0 = key;
+                }
+                bindings.axes.copy_from_slice(&keys[14..]);
+            } else {
+                tracing::warn!("invalid VICTORY_PAD_BINDINGS; using the default keyboard bindings");
+            }
+        }
+        bindings
+    })
+}
+
 fn fallback(keys: &[KeyState]) -> PadState {
+    let bindings = pad_bindings();
+    let [lt, rt, left, right, up, down, look_right, look_left, look_up, look_down] = bindings.axes;
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -124,16 +161,16 @@ fn fallback(keys: &[KeyState]) -> PadState {
         }
     };
     PadState {
-        buttons: FALLBACK_BUTTONS
+        buttons: bindings.buttons
             .iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
+        left_trigger: on(lt),
+        right_trigger: on(rt),
+        left_x: on(right) - on(left),
+        left_y: on(up) - on(down),
+        right_x: on(look_right) - on(look_left),
+        right_y: on(look_up) - on(look_down),
     }
 }
 
@@ -430,12 +467,14 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys) = {
+        let (pads, keys, keyboard_pad) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys())
+            let keys = source.keys();
+            let keyboard_pad = merged(fallback(&keys), source.mouse_look());
+            (pads, keys, keyboard_pad)
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
+        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, keyboard_pad);
         self.deliver(events);
     }
 
@@ -481,11 +520,12 @@ impl State {
         one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        keyboard_pad: PadState,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(keyboard_pad, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -494,7 +534,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then_some(Value::Pad(keyboard_pad));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1119,6 +1159,7 @@ pub(crate) fn module() -> HleModule {
 mod host {
     use std::time::{Duration, Instant};
 
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
@@ -1132,7 +1173,7 @@ mod host {
         XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
+        GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, SetCursorPos,
     };
 
     use super::*;
@@ -1177,6 +1218,86 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        mouse: MouseLook,
+    }
+
+    #[derive(Default)]
+    struct MouseLook {
+        window: usize,
+        click_down: bool,
+        toggle_down: bool,
+        center: Option<(i32, i32)>,
+        motion: Option<(Instant, f32, f32)>,
+    }
+
+    impl MouseLook {
+        fn poll(&mut self) -> PadState {
+            static SENSITIVITY: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+            let Some(sensitivity) = *SENSITIVITY.get_or_init(|| {
+                (std::env::var_os("VICTORY_MOUSE_LOOK").as_deref() == Some(std::ffi::OsStr::new("1")))
+                    .then(|| std::env::var("VICTORY_MOUSE_SENSITIVITY").ok().and_then(|v| v.parse().ok())
+                        .filter(|v| (0.25..=4.0).contains(v)).unwrap_or(1.0))
+            }) else { return PadState::default() };
+            let window = focused_window();
+            let click = key_down(0x01);
+            let toggle = key_down(0x77);
+            let clicked = !std::mem::replace(&mut self.click_down, click) && click;
+            let toggled = !std::mem::replace(&mut self.toggle_down, toggle) && toggle;
+            if window.is_null() || key_down(0x1b) || (toggled && self.window != 0) {
+                self.release();
+                return PadState::default();
+            }
+            if self.window != window as usize {
+                self.release();
+                if !clicked && !toggled {
+                    return PadState::default();
+                }
+            }
+            let mut rect = RECT::default();
+            let mut cursor = POINT::default();
+            // SAFETY: the window is ours and both outputs are valid.
+            if unsafe { GetWindowRect(window, &mut rect) == 0 || GetCursorPos(&mut cursor) == 0 } {
+                self.release();
+                return PadState::default();
+            }
+            if self.window == 0 && !toggled
+                && (!(rect.left..rect.right).contains(&cursor.x) || !(rect.top + 32..rect.bottom).contains(&cursor.y))
+            {
+                return PadState::default();
+            }
+            self.window = window as usize;
+            let center = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+            let previous = self.center.replace(center);
+            let delta = (cursor.x - center.0, center.1 - cursor.y);
+            if delta != (0, 0) && focused_window() == window {
+                // SAFETY: cursor motion is confined to the focused title.
+                // We don't take the system's shared cursor clip.
+                if unsafe { SetCursorPos(center.0, center.1) } == 0 {
+                    self.release();
+                    return PadState::default();
+                }
+            }
+            let now = Instant::now();
+            if previous == Some(center) && delta != (0, 0) {
+                let axis = |pixels: i32| (pixels as f32 * sensitivity / 18.0).clamp(-1.0, 1.0);
+                self.motion = Some((now, axis(delta.0), axis(delta.1)));
+            }
+            let Some((at, x, y)) = self.motion else { return PadState::default() };
+            // Keep short movements visible to a title sampling at 10 FPS.
+            let weight = (1.0 - (now - at).as_secs_f32() / 0.10).max(0.0);
+            PadState { right_x: x * weight, right_y: y * weight, ..PadState::default() }
+        }
+
+        fn release(&mut self) {
+            self.window = 0;
+            self.center = None;
+            self.motion = None;
+        }
+    }
+
+    fn key_down(vk: u8) -> bool {
+        // SAFETY: a plain keyboard-state query.
+        (unsafe { GetAsyncKeyState(i32::from(vk)) }) < 0
     }
 
     impl Source for Host {
@@ -1199,7 +1320,7 @@ mod host {
             // to the pad (the title's start screen) saw nothing.
             if slot == 0 {
                 for vk in scripted() {
-                    if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
+                    if let Some(&(_, button)) = pad_bindings().buttons.iter().find(|(key, _)| *key == vk) {
                         pad.buttons |= button;
                     }
                 }
@@ -1209,7 +1330,7 @@ mod host {
 
         fn keys(&mut self) -> Vec<KeyState> {
             let mut down = scripted();
-            if focused() {
+            if !focused_window().is_null() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
                 let held: Vec<u8> = (0x08..=0xFE_u8)
@@ -1229,6 +1350,10 @@ mod host {
                     ..Default::default()
                 })
                 .collect()
+        }
+
+        fn mouse_look(&mut self) -> PadState {
+            self.mouse.poll()
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
@@ -1384,12 +1509,13 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    fn focused_window() -> HWND {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
-            GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
-            process == GetCurrentProcessId()
+            let window = GetForegroundWindow();
+            GetWindowThreadProcessId(window, &mut process);
+            if process == GetCurrentProcessId() { window } else { std::ptr::null_mut() }
         }
     }
 

@@ -81,6 +81,24 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
 const RENDERER_SELECTION: u32 = 0x007e_9421;
 const STOCK_RENDERER_SELECTION: [u8; 8] = [0xb8, 6, 0, 0, 0, 0x0f, 0x45, 0xc1];
 const TEMPORAL_SCALE_MAX: u32 = 0x028f_1e87;
+const SDR_936P_MODE: u32 = 0x0615_c0d0;
+const SDR_1080P_MODE: u32 = 0x0615_c0e0;
+const SERIES_S_SCANOUT_RESERVATION: u32 = 0x0247_ad45;
+
+/// Prefer the retail image's next smaller SDR mode. Keep its validation
+/// active and use the 78 MiB reservation verified at 1664x936.
+pub(super) fn prepare_series_s_936p(image: &mut PreparedImage) -> Result<()> {
+    const MODE_936P: [u8; 16] = [128, 6, 0, 0, 168, 3, 0, 0, 60, 0, 0, 0, 1, 0, 0, 0];
+    const MODE_1080P: [u8; 16] = [128, 7, 0, 0, 56, 4, 0, 0, 60, 0, 0, 0, 1, 0, 0, 0];
+    ensure!(image.original_hash.to_hex().as_str() == RETAIL_BUILD, "unsupported 936p display build");
+    ensure!(*field::<16>(image, SDR_936P_MODE)? == MODE_936P, "unexpected retail 936p mode");
+    ensure!(*field::<16>(image, SDR_1080P_MODE)? == MODE_1080P, "unexpected retail 1080p mode");
+    let reservation = field::<5>(image, SERIES_S_SCANOUT_RESERVATION)?;
+    ensure!(*reservation == [0xb8, 0, 0, 0x20, 5], "unexpected Series S scanout reservation");
+    reservation[1..].copy_from_slice(&(78u32 << 20).to_le_bytes());
+    *field::<16>(image, SDR_1080P_MODE)? = MODE_936P;
+    Ok(())
+}
 
 /// Pin the scene scale through the title's temporal renderer. Adapted from
 /// the VIctory loader's render-scale hooks (388d255, GPL-3.0-or-later).

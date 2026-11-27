@@ -4,12 +4,14 @@ param(
     [string]$CacheRoot = (Join-Path $env:LOCALAPPDATA 'VictoryFoxhound'),
     [switch]$Stock,
     [switch]$NativeResolution,
+    [switch]$Output1080p,
     [switch]$ShowProfile,
+    [switch]$ConfigureControls,
     [string]$KeysFile,
     [string]$FrameTimes,
     [ValidateSet('release', 'diag')][string]$Build = 'release',
     [hashtable]$More = @{},
-    [ValidateRange(0.2, 1.0)][double]$RenderScale = 0.35,
+    [ValidateRange(0.2, 1.0)][double]$RenderScale = 0.39,
     [ValidateRange(0, 100000)][int]$WarmUsed = 40,
     [ValidateRange(128, 2048)][int]$CardBuffersMiB = 1024,
     [ValidateRange(16, 32768)][int]$CardMinKiB = 64,
@@ -34,19 +36,34 @@ if (!$Stock) {
     $settings.VICTORY_CARD_ROOM_FOR_TARGETS_MB = '1536'
     $settings.VICTORY_TEXTURE_BLOCK_MB = '32'
     $settings.VICTORY_AMBIENT_GRID = 'compact'
-    $settings.VICTORY_TEXTURE_ROOM_PERCENT = '85'
-    $settings.VICTORY_VRAM_HEADROOM_MB = '256'
+    $settings.VICTORY_AMBIENT_FLOOR = '0.065'
+    $settings.VICTORY_TEXTURE_ROOM_PERCENT = '82'
+    $settings.VICTORY_VRAM_HEADROOM_MB = '384'
+    $settings.VICTORY_THIN_THREADS = '6'
     $settings.VICTORY_FETCH_CHECK = '1'
     $settings.VICTORY_DYNAMIC_SLOTS = '524288'
     $settings.VICTORY_BURY_LAG = '16'
     $settings.VICTORY_ASYNC_SUBMIT = '1'
     $settings.VICTORY_PIPELINE_WAIT_MS = '100'
     if (!$NativeResolution) {
+        if ($Output1080p) {
+            if (!$PSBoundParameters.ContainsKey('RenderScale')) { $RenderScale = 0.35 }
+        } else {
+            $settings.VICTORY_SERIES_S_936P = '1'
+            $settings.VICTORY_DISPLAY_MODE = '1664x936'
+        }
         $settings.VICTORY_RENDER_SCALE = $RenderScale.ToString([Globalization.CultureInfo]::InvariantCulture)
     }
 }
 if ($KeysFile) { $settings.VICTORY_KEYS_FILE = $KeysFile }
 if ($FrameTimes) { $settings.VICTORY_FRAME_TIMINGS_FILE = $FrameTimes }
+if ($ConfigureControls -and !$ShowProfile -and (Get-Process victory -ErrorAction SilentlyContinue)) {
+    throw 'Ferme la session Victory avant de configurer les commandes et de relancer le jeu.'
+}
+. (Join-Path $PSScriptRoot 'foxhound-controls.ps1')
+$controls = Get-FoxhoundControls -Path (Join-Path $base 'controls.json') -Configure:($ConfigureControls -and !$ShowProfile)
+if ($null -eq $controls) { return }
+foreach ($key in $controls.Keys) { $settings[$key] = $controls[$key] }
 foreach ($key in $More.Keys) { $settings[$key] = $More[$key] }
 if ($ShowProfile) {
     $settings.GetEnumerator() | Sort-Object Key | Format-Table -AutoSize
