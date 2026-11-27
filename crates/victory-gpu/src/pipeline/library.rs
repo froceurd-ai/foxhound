@@ -488,6 +488,7 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// start renames it over the library first ([`Blob::of`]).
 const NEXT_FILE: &str = "host-pipelines.next";
 const EARLY_FILE: &str = "early-pipelines.txt";
+const OPENING_FILE: &str = "opening-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
 
@@ -686,6 +687,14 @@ pub(crate) fn save(now: bool) {
     let written = library_written
         .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
+    let written = written.and_then(|()| {
+        let opening = OPENING.lock().unwrap_or_else(|e| e.into_inner()).join("\n");
+        if opening.is_empty() {
+            Ok(())
+        } else {
+            write_atomically(&dir.join(OPENING_FILE), opening.as_bytes())
+        }
+    });
     match written {
         Ok(()) => tracing::info!(
             bytes,
@@ -791,6 +800,7 @@ pub(crate) fn note_time(key: &str, ms: u64) {
 
 /// Title pipeline keys requested by draws or dispatches (this run and the last).
 static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static OPENING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static USED_CHANGED: AtomicBool = AtomicBool::new(false);
 
 fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
@@ -822,6 +832,15 @@ pub(crate) fn wanted_early(key: &str) -> bool {
 
 /// A draw or dispatch requested the title pipeline with `key`.
 pub(crate) fn note_used(key: &str) {
+    // Start after the splash screens. Keep only the first new requests so
+    // the next launch can warm the opening without warming the whole title.
+    if crate::draw::drawn() >= 4096 {
+        let mut opening = OPENING.lock().unwrap_or_else(|e| e.into_inner());
+        if opening.len() < 1024 && !opening.iter().any(|seen| seen == key) {
+            opening.push(key.to_owned());
+            USED_CHANGED.store(true, Ordering::Relaxed);
+        }
+    }
     let mut used = used();
     let set = used.get_or_insert_with(HashSet::new);
     if set.len() < EARLY_MAX && set.insert(key.to_owned()) {

@@ -23,6 +23,8 @@ param(
     [switch]$FrameGen,
     # Frames begin every 1/Fps s whatever the title asks (it asks 1/30); the frame time is the layer's limit.
     [ValidateRange(1, 1000)][int]$Fps = 0,
+    # Optionally warm a bounded number of pipelines previously used by the title.
+    [ValidateRange(0, 100000)][int]$WarmUsed = 0,
     [hashtable]$More = @{}
 )
 $repo = Split-Path $PSScriptRoot -Parent
@@ -84,5 +86,13 @@ $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false))
 $writer.WriteLine("# console=$console build=$Build switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
 Write-Host "Log: $log"
 Push-Location $repo   # victory.toml is read from here
-try { & $victory run $Exe --console $console --execute 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line } }
+try {
+    if ($WarmUsed -gt 0) {
+        & $victory warm --used --jobs 2 --limit $WarmUsed 2>&1 | ForEach-Object {
+            $line = "$_"; $writer.WriteLine($line); $line
+        }
+        if ($LASTEXITCODE -ne 0) { throw "Pipeline warmup failed ($LASTEXITCODE). See $log." }
+    }
+    & $victory run $Exe --console $console --execute 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line }
+}
 finally { Pop-Location; $writer.Dispose() }

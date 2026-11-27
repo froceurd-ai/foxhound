@@ -27,6 +27,8 @@
 //! - unset or `0`/`off`: the title's own output.
 //! - a number: that share of the estimate (1: all of it).
 //! - `constant:<level>`: the constant, as beloooo's fork has it.
+//! `VICTORY_AMBIENT_GRID=compact` uses fewer cells and probes for the
+//! same directional estimate on slower GPUs.
 //!
 //! `VICTORY_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //! `VICTORY_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
@@ -208,11 +210,7 @@ fn shade() -> [f32; 2] {
 
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
-#define CX 64
-#define CY 36
 #define CELLS (CX * CY)
-#define PX 160
-#define PY 90
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
@@ -484,12 +482,20 @@ void raise(uint3 at : SV_DispatchThreadID) {
 #endif
 "#;
 
-/// Bytes of the cells' buffer and of the points'.
-const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
-const POINT_BYTES: u64 = 160 * 90 * 48;
+/// Grid dimensions shared by the shader, its buffers, and dispatch.
+#[derive(Clone, Copy)]
+struct Grid {
+    cells: [u32; 2],
+    probes: [u32; 2],
+}
+
+impl Grid {
+    const FULL: Self = Self { cells: [64, 36], probes: [160, 90] };
+    const COMPACT: Self = Self { cells: [32, 20], probes: [80, 46] };
+}
 
 struct Pass {
+    grid: Grid,
     root: ID3D12RootSignature,
     keep: ID3D12PipelineState,
     mean: ID3D12PipelineState,
@@ -507,9 +513,17 @@ unsafe impl Send for Pass {}
 unsafe impl Sync for Pass {}
 
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+    let grid = if std::env::var_os("VICTORY_AMBIENT_GRID").is_some_and(|v| v == "compact") {
+        Grid::COMPACT
+    } else {
+        Grid::FULL
+    };
+    let [cx, cy] = grid.cells;
+    let [px, py] = grid.probes;
+    let sizes = format!("#define CX {cx}\n#define CY {cy}\n#define PX {px}\n#define PY {py}");
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define {part}\n{sizes}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -531,7 +545,13 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
+    let cell_count = u64::from(cx * cy);
+    let probe_count = u64::from(px * py);
+    let cells = made((27 * cell_count + 1) * 16)?;
+    let points = made(probe_count * 48)?;
+    tracing::info!(cells = ?grid.cells, probes = ?grid.probes, "indirect lighting grid");
     Ok(Pass {
+        grid,
         root: root.ok_or_else(windows::core::Error::empty)?,
         keep,
         mean,
@@ -540,8 +560,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
-        cells: made(CELL_BYTES)?,
-        points: made(POINT_BYTES)?,
+        cells,
+        points,
     })
 }
 
@@ -733,25 +753,28 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             l.Dispatch(x, y, z);
             uav_barrier(l);
         };
+        // The grids are multiples of the corresponding shader group sizes.
+        let [cx, cy] = pass.grid.cells;
+        let [px, py] = pass.grid.probes;
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
+                run(&pass.keep, cx / 8, cy / 4, 1);
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    run(&pass.place, cx / 8, cy / 4, 1);
+                    run(&pass.gather, px / 8, py / 2, 1);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
-                run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
+                run(&pass.place, cx / 8, cy / 4, 1);
+                run(&pass.gather, px / 8, py / 2, 1);
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }

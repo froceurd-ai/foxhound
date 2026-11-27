@@ -9244,8 +9244,44 @@ struct Meter {
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
+    timings: Option<PresentTimings>,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+}
+
+/// Optional per-present measurements, buffered so the benchmark does not
+/// issue a filesystem write for every frame. Use a fresh path per run.
+struct PresentTimings {
+    file: std::io::BufWriter<std::fs::File>,
+    previous: Option<std::time::Instant>,
+}
+
+impl PresentTimings {
+    fn open() -> Option<Self> {
+        use std::io::Write;
+        let path = std::env::var_os("VICTORY_FRAME_TIMINGS_FILE")?;
+        let path = std::path::Path::new(&path);
+        let result = std::fs::OpenOptions::new().write(true).create_new(true).open(path).and_then(|file| {
+            let mut file = std::io::BufWriter::new(file);
+            writeln!(file, "frame,interval_us,queued_pipelines")?;
+            Ok(Self { file, previous: None })
+        });
+        match result {
+            Ok(timings) => Some(timings),
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "could not record per-present timings");
+                None
+            }
+        }
+    }
+
+    fn record(&mut self, frame: u64, now: std::time::Instant) -> std::io::Result<()> {
+        use std::io::Write;
+        if let Some(previous) = self.previous.replace(now) {
+            writeln!(self.file, "{frame},{},{}", (now - previous).as_micros(), crate::pipeline::making())?;
+        }
+        Ok(())
+    }
 }
 
 impl Meter {
@@ -9258,6 +9294,7 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
+            timings: PresentTimings::open(),
             caption: None,
         }
     }
@@ -9269,7 +9306,7 @@ impl Meter {
     }
 
     /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
+    fn frame(&mut self, hwnd: HWND, frame: u64, presented: bool) {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -9279,7 +9316,18 @@ impl Meter {
         {
             self.copy_stats_frames += 1;
         }
-        let elapsed = self.since.elapsed();
+        let now = std::time::Instant::now();
+        let elapsed = now - self.since;
+        if let Some(timings) = &mut self.timings {
+            let result = if presented { timings.record(frame, now) } else { Ok(()) };
+            if let Err(error) = result.and_then(|_| {
+                use std::io::Write;
+                if elapsed >= std::time::Duration::from_secs(1) { timings.file.flush() } else { Ok(()) }
+            }) {
+                tracing::warn!(%error, "stopped recording per-present timings");
+                self.timings = None;
+            }
+        }
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
@@ -10015,13 +10063,13 @@ impl Host {
                 },
             );
             let called = crate::streamline::present_called(&presenting);
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let presented = p.swap_chain.Present(0, DXGI_PRESENT(0)).is_ok();
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, frame, presented);
             showing.end();
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));

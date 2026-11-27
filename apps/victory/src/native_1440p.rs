@@ -80,6 +80,22 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
 /// FidelityFX path, 7).
 const RENDERER_SELECTION: u32 = 0x007e_9421;
 const STOCK_RENDERER_SELECTION: [u8; 8] = [0xb8, 6, 0, 0, 0, 0x0f, 0x45, 0xc1];
+const TEMPORAL_SCALE_MAX: u32 = 0x028f_1e87;
+
+/// Pin the scene scale through the title's temporal renderer. Adapted from
+/// the VIctory loader's render-scale hooks (388d255, GPL-3.0-or-later).
+pub(super) fn prepare_temporal_scale(image: &mut PreparedImage, scale: f32) -> Result<()> {
+    ensure!((0.2..=1.0).contains(&scale), "render scale must be between 0.2 and 1.0");
+    ensure!(image.original_hash.to_hex().as_str() == RETAIL_BUILD, "unsupported render-scale build");
+    ensure!(*field::<8>(image, RENDERER_SELECTION)? == STOCK_RENDERER_SELECTION, "unexpected renderer selection");
+    ensure!(*field::<4>(image, TEMPORAL_SCALE)? == (2.0f32 / 3.0).to_le_bytes(), "unexpected temporal scale");
+    let limit = [0xc5, 0xfa, 0x5f, 0x86, 0x90, 0, 0, 0];
+    ensure!(*field::<8>(image, TEMPORAL_SCALE_MAX)? == limit, "unexpected temporal scale limit");
+    field::<8>(image, RENDERER_SELECTION)?[5..].copy_from_slice(&[0x0f, 0x1f, 0x00]);
+    *field::<4>(image, TEMPORAL_SCALE)? = scale.to_le_bytes();
+    field::<8>(image, TEMPORAL_SCALE_MAX)?[2] = 0x10;
+    Ok(())
+}
 /// The FidelityFX path's render size: the console check's result (Series S)
 /// is noted as the FidelityFX quality mode and picks the scaled branch
 /// (`movzx eax, al; mov [r14+0x90], eax; test al, al; jne`), whose scale

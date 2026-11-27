@@ -2266,7 +2266,11 @@ pub(crate) fn let_go_idle() {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
+    let pressure = crate::pool::texture_pressure(memory);
     let (idle_ms, most) = match memory {
+        // Prefer already idle, unreferenced texture copies. Their source
+        // stays in title memory, and a last reference still protects the copy.
+        Some(_) if pressure > 0 => (8_000, pressure.min(128 << 20)),
         Some([budget, used, ..]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
@@ -2357,6 +2361,9 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+    if went > 0 && pressure > 0 {
+        tracing::info!(copies = went, mib = bytes >> 20, "retired idle texture copies under VRAM pressure");
+    }
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -2747,6 +2754,14 @@ fn host_texture_as(
             )
         }
     } else {
+        // A missed pool allocation must not bypass the physical budget
+        // by allocating the same speculative texture as a committed one.
+        if fills(desc) && crate::pool::defer_texture_growth(|| {
+            // SAFETY: `d` is the valid host description used below.
+            unsafe { host.device.GetResourceAllocationInfo(0, &[std::mem::transmute_copy(&d)]) }.SizeInBytes
+        }) {
+            return None;
+        }
         // SAFETY: the description has the host layout (checked size, same
         // fields); the out pointer is ours.
         unsafe {
