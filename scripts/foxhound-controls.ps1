@@ -11,6 +11,7 @@ function Get-FoxhoundControls {
     $defaults = @(27, 9, 13, 8, 88, 89, 38, 40, 37, 39, 81, 69, 70, 72, 90, 67, 65, 68, 87, 83, 76, 74, 73, 75)
     $choices = [ordered]@{
         'Aucune' = 0; 'Entrée' = 13; 'Échap' = 27; 'Retour arrière' = 8; 'Tabulation' = 9
+        'Clic gauche' = 1; 'Clic droit' = 2; 'Clic molette' = 4; 'Souris 4' = 5; 'Souris 5' = 6
         'Espace' = 32; 'Flèche haut' = 38; 'Flèche bas' = 40; 'Flèche gauche' = 37; 'Flèche droite' = 39
         'Maj gauche' = 160; 'Maj droite' = 161; 'Ctrl gauche' = 162; 'Ctrl droit' = 163
         'Alt gauche' = 164; 'Alt droit' = 165; 'Inser' = 45; 'Suppr' = 46
@@ -54,7 +55,7 @@ function Get-FoxhoundControls {
         $form.Font = [Drawing.Font]::new('Segoe UI', 10)
 
         $header = [Windows.Forms.Label]::new()
-        $header.Text = 'Choisis les touches qui pilotent la manette en jeu.'
+        $header.Text = 'Associe chaque commande Xbox à une touche ou à un bouton de souris.'
         $header.Dock = 'Top'
         $header.Height = 36
         $header.Padding = [Windows.Forms.Padding]::new(12, 8, 0, 0)
@@ -86,7 +87,7 @@ function Get-FoxhoundControls {
         $footer.FlowDirection = 'TopDown'
         $footer.WrapContents = $false
         $footer.Dock = 'Bottom'
-        $footer.Height = 116
+        $footer.Height = 132
         $footer.Padding = [Windows.Forms.Padding]::new(10, 4, 0, 0)
         $options = [Windows.Forms.FlowLayoutPanel]::new()
         $options.AutoSize = $true
@@ -107,7 +108,7 @@ function Get-FoxhoundControls {
         $sensitivity.Width = 65
         $options.Controls.AddRange(@($mouse, $sensitivityLabel, $sensitivity))
         $hint = [Windows.Forms.Label]::new()
-        $hint.Text = 'Clique dans le jeu pour capturer la souris. F8 bascule la capture. Échap la libère.'
+        $hint.Text = "F8 bascule la capture. Échap la libère.`nLe clic gauche capture aussi la souris quand il est libre."
         $hint.AutoSize = $true
 
         $buttons = [Windows.Forms.FlowLayoutPanel]::new()

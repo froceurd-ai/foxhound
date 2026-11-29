@@ -60,6 +60,7 @@ const DEVICES: usize = PADS + 2;
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
+const MOUSE_BUTTONS: [u8; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -111,6 +112,9 @@ trait Source: Send {
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
+    fn mouse_buttons(&mut self) -> u8 {
+        0
+    }
     fn mouse_look(&mut self) -> PadState {
         PadState::default()
     }
@@ -121,6 +125,12 @@ trait Source: Send {
 struct PadBindings {
     buttons: [(u8, u32); 14],
     axes: [u8; 10],
+}
+
+impl PadBindings {
+    fn uses(&self, vk: u8) -> bool {
+        self.axes.contains(&vk) || self.buttons.iter().any(|&(key, _)| key == vk)
+    }
 }
 
 fn pad_bindings() -> &'static PadBindings {
@@ -136,7 +146,7 @@ fn pad_bindings() -> &'static PadBindings {
             let keys = value.split(',').map(str::parse::<u8>).collect::<Result<Vec<_>, _>>();
             if let Ok(keys) = keys
                 && keys.len() == 24
-                && keys.iter().all(|&key| key == 0 || (0x08..0xff).contains(&key) && key != 0x77)
+                && keys.iter().all(|&key| key == 0 || MOUSE_BUTTONS.contains(&key) || (0x08..0xff).contains(&key) && key != 0x77)
             {
                 for (binding, &key) in bindings.buttons.iter_mut().zip(&keys) {
                     binding.0 = key;
@@ -150,11 +160,15 @@ fn pad_bindings() -> &'static PadBindings {
     })
 }
 
-fn fallback(keys: &[KeyState]) -> PadState {
-    let bindings = pad_bindings();
+fn fallback(bindings: &PadBindings, keys: &[KeyState], mouse_buttons: u8) -> PadState {
     let [lt, rt, left, right, up, down, look_right, look_left, look_up, look_down] = bindings.axes;
     let on = |vk: u8| {
-        if keys.iter().any(|k| k.virtual_key == vk) {
+        let down = if let Some(index) = MOUSE_BUTTONS.iter().position(|&key| key == vk) {
+            mouse_buttons & (1 << index) != 0
+        } else {
+            vk != 0 && keys.iter().any(|k| k.virtual_key == vk)
+        };
+        if down {
             1.0
         } else {
             0.0
@@ -172,6 +186,22 @@ fn fallback(keys: &[KeyState]) -> PadState {
         right_x: on(look_right) - on(look_left),
         right_y: on(look_up) - on(look_down),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn mouse_buttons_can_drive_gamepad_buttons_triggers_and_sticks() {
+    let mut bindings = PadBindings { buttons: FALLBACK_BUTTONS, axes: *b"ZCADWSLJIK" };
+    bindings.buttons[2].0 = 0x05;
+    bindings.axes[1] = 0x01;
+    bindings.axes[6] = 0x02;
+    bindings.axes[7] = 0;
+
+    let pad = fallback(&bindings, &[KeyState::default()], 0b01011);
+    assert_eq!(pad.buttons, A);
+    assert_eq!(pad.right_trigger, 1.0);
+    assert_eq!(pad.right_x, 1.0);
+    assert_eq!(fallback(&bindings, &[], 0), PadState::default());
 }
 
 /// Two pads as one: buttons of both, and of each axis and trigger the one
@@ -471,7 +501,8 @@ impl Hub {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let keys = source.keys();
-            let keyboard_pad = merged(fallback(&keys), source.mouse_look());
+            let buttons = source.mouse_buttons();
+            let keyboard_pad = merged(fallback(pad_bindings(), &keys, buttons), source.mouse_look());
             (pads, keys, keyboard_pad)
         };
         let events = self.state().poll(&self.devices, self.one_pad, pads, keys, keyboard_pad);
@@ -1249,7 +1280,7 @@ mod host {
             }
             if self.window != window as usize {
                 self.release();
-                if !clicked && !toggled {
+                if !toggled && (!clicked || pad_bindings().uses(0x01)) {
                     return PadState::default();
                 }
             }
@@ -1354,6 +1385,15 @@ mod host {
 
         fn mouse_look(&mut self) -> PadState {
             self.mouse.poll()
+        }
+
+        fn mouse_buttons(&mut self) -> u8 {
+            if focused_window().is_null() {
+                return 0;
+            }
+            MOUSE_BUTTONS.iter().enumerate().fold(0, |mask, (index, &vk)| {
+                mask | (u8::from(key_down(vk)) << index)
+            })
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
